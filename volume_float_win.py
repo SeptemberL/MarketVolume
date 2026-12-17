@@ -39,7 +39,7 @@ from volume_core import (STATE_DIR, analyze, fmt_amount, fmt_hand, index_brief, 
                          load_settings, settings_mtime, watch_snapshot, StockTracker,
                          stock_segments, fmt_delta_wan,
                          SEG_UP, SEG_DN, SEG_FLAT, SEG_DIM,
-                         CYCLE_SEC_DEFAULT)
+                         CYCLE_SEC_DEFAULT, INDEX_CODES)
 
 # ============ 配置 ============
 REFRESH_SEC = 10
@@ -49,6 +49,8 @@ FAIL_STREAK_SLOW = 3
 SLOW_REFRESH_SEC = 30
 POS_FILE = os.path.join(STATE_DIR, '.win_position')
 COMPACT_FILE = os.path.join(STATE_DIR, '.compact_mode')
+MINIMAL_FILE = os.path.join(STATE_DIR, '.minimal_mode')
+MINIMAL_ITEMS = ('上证', '创业板', '科创50', '量能')
 SETTINGS_WIN = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'settings_win.py')
 
 # 颜色(中国股市惯例: 涨/放量=红, 跌/缩量=绿)
@@ -75,7 +77,6 @@ class VolumeFloatWin:
         self.root.title('量能监控')
         self.root.overrideredirect(True)         # 无边框
         self.root.attributes('-topmost', True)   # 置顶
-        self.root.attributes('-alpha', 0.96)     # 轻微半透明
         self.root.configure(bg=C_BG)
 
         # ---- 运行状态 ----
@@ -91,6 +92,8 @@ class VolumeFloatWin:
         self._background = BackgroundData()
         self._expanded = False
         self._compact = os.path.exists(COMPACT_FILE)
+        self._minimal = False
+        self._minimal_idx = 0
         # 跌停告警闪烁: 跌停家数>10 时每分钟闪一次(见 volume_core.need_flash)
         self._flash_on = False
         self._flash_minute = None
@@ -98,6 +101,7 @@ class VolumeFloatWin:
         self._drag_data = {'x': 0, 'y': 0}
         # 监视股票轮播(设置页写 .settings.json): 指数视图 <-> 个股视图 循环
         self._settings = load_settings()
+        self.root.attributes('-alpha', self._settings['opacity'] / 100)
         self._settings_mtime = settings_mtime()
         self._stocks = {}                      # code -> 个股快照
         self._stock_tracker = StockTracker()   # 个股成交额"较上次刷新"的增减
@@ -120,6 +124,8 @@ class VolumeFloatWin:
         self._restore_position()
         if expanded:
             self._toggle_expand()
+        elif os.path.exists(MINIMAL_FILE):
+            self._set_minimal(True)
 
         # ---- 拖拽/菜单(全局绑定, 用 x_root 屏幕坐标避免事件目标漂移) ----
         self.root.bind_all('<Button-1>', self._on_drag_start)
@@ -157,7 +163,11 @@ class VolumeFloatWin:
             return
         self._settings_mtime = mt
         old = self._cycle_keys
+        old_sec = self._settings['minimal_sec']
         self._settings = load_settings()
+        self.root.attributes('-alpha', self._settings['opacity'] / 100)
+        if self._minimal and old_sec != self._settings['minimal_sec']:
+            self._cycle_ts = time.time()
         self._cycle_keys = self._build_cycle_keys()
         if self._cycle_keys != old:
             self._cycle_idx = 0
@@ -187,6 +197,13 @@ class VolumeFloatWin:
             if alert:
                 self._show_spike(alert)
             self._reload_settings_if_changed()
+            if self._minimal:
+                now = time.time()
+                if self._last_snapshot and now - self._cycle_ts >= self._settings['minimal_sec']:
+                    self._cycle_ts = now
+                    self._minimal_idx = (self._minimal_idx + 1) % len(MINIMAL_ITEMS)
+                    self._update_title(self._last_snapshot)
+                return
             keys = self._cycle_keys
             if len(keys) > 1:
                 now = time.time()
@@ -255,9 +272,12 @@ class VolumeFloatWin:
         self.ctx_menu.add_command(label='展开/收起详情', command=self._toggle_expand)
         self.ctx_menu.add_command(label='立即刷新', command=self.refresh)
         self.ctx_menu.add_separator()
-        self.ctx_menu.add_command(label='设置…（监视股票 / 切换间隔）',
+        self.ctx_menu.add_command(label='设置…（透明度 / 轮播 / 自选股）',
                                   command=self._open_settings)
         self.ctx_menu.add_command(label='简洁模式', command=self._toggle_compact)
+        self.minimal_var = tk.BooleanVar(value=False)
+        self.ctx_menu.add_checkbutton(label='极简模式', variable=self.minimal_var,
+                                      command=lambda: self._set_minimal(self.minimal_var.get()))
         self.ctx_menu.add_separator()
         self.alert_enabled = tk.BooleanVar(value=True)
         self.ctx_menu.add_checkbutton(label='爆量预警', variable=self.alert_enabled,
@@ -353,6 +373,8 @@ class VolumeFloatWin:
 
     def _apply_quotes(self, snap, last_err):
         if snap:
+            if self._minimal and self._last_snapshot is None:
+                self._cycle_ts = time.time()
             self._fail_streak = 0
             self._last_err = None
             self._last_snapshot = snap
@@ -415,7 +437,32 @@ class VolumeFloatWin:
                 segs.append((c_txt, color))
         return segs
 
+    def _minimal_parts(self, s):
+        i = self._minimal_idx
+        if i < len(INDEX_CODES):
+            idx = next((v for v in s.get('indices') or [] if v.get('code') == INDEX_CODES[i]), {})
+            if not idx and i == 0:
+                idx = {'price': s.get('price'), 'change_pct': s.get('change_pct')}
+            price, pct, change = index_brief(dict(idx, abbr=MINIMAL_ITEMS[i]))
+            parts = [(price, C_FG)]
+            if pct:
+                parts.append((pct, C_UP if change > 0 else C_DN if change < 0 else C_FG))
+        else:
+            delta = s.get('amount_diff_wan')
+            if delta is None:
+                parts = [('量能 --', C_FG_DIM)]
+            else:
+                text, color = (('放量', C_UP) if delta > 0 else
+                               ('缩量', C_DN) if delta < 0 else ('平量', C_FG))
+                parts = [(f'{text} {abs(delta) / 10000:,.1f}亿', color)]
+        if self._last_err:
+            parts.append((' 旧', C_WARN))
+        return parts
+
     def _update_title(self, s):
+        if self._minimal:
+            self._set_title_segments(self._minimal_parts(s))
+            return
         st = self._current_stock()
         if st is not None:                      # 轮播到个股: 整条换成该股卡片
             self._set_title_segments(self._stock_title_parts(st, s))
@@ -623,6 +670,8 @@ class VolumeFloatWin:
         self.lbl_status.config(text=' | '.join(parts))
 
     def _set_fail_ui(self):
+        if self._minimal and self._last_snapshot:
+            self._update_title(self._last_snapshot)
         if not self._last_snapshot:
             self._set_title_segments([('更新失败, 重试中…', C_WARN)])
         self.lbl_status.config(text='连续失败 %d 次 | %s' % (self._fail_streak, str(self._last_err)[:55]))
@@ -638,12 +687,46 @@ class VolumeFloatWin:
         if event.widget is self.lbl_close or event.widget.winfo_toplevel() is not self.root:
             return
         self._on_drag_start(event)
+        if self._minimal:
+            self._set_minimal(False)
         if self._compact != self._expanded:
             self._toggle_compact()
         self._toggle_expand()
         return 'break'
 
+    def _set_minimal(self, enabled):
+        if enabled and self._expanded:
+            self._toggle_expand()
+        self._minimal = enabled
+        self.minimal_var.set(enabled)
+        self._minimal_idx = 0
+        self._cycle_ts = time.time()
+        if enabled:
+            self.lbl_close.pack_forget()
+            self.lbl_status.pack_forget()
+            self.title_row.pack_configure(padx=6, pady=2)
+            self.seg_frame.configure(width=self.font_main.measure('科创50 3888.8 +10.00%'),
+                                     height=self.font_main.metrics('linespace') + 4)
+            self.seg_frame.pack_propagate(False)
+        else:
+            self.seg_frame.pack_propagate(True)
+            self.title_row.pack_configure(padx=8, pady=(6, 2))
+            self.lbl_close.pack(side='right')
+            self.lbl_status.pack(fill='x', padx=8, pady=(0, 4))
+        try:
+            if enabled:
+                open(MINIMAL_FILE, 'a').close()
+            elif os.path.exists(MINIMAL_FILE):
+                os.remove(MINIMAL_FILE)
+        except OSError:
+            pass
+        if self._last_snapshot:
+            self._update_title(self._last_snapshot)
+        self.root.after(50, self._fit_screen)
+
     def _toggle_expand(self):
+        if self._minimal:
+            self._set_minimal(False)
         self._expanded = not self._expanded
         if self._expanded:
             self.detail_frame.pack(fill='both', expand=True, padx=2, pady=(2, 0))
@@ -663,6 +746,10 @@ class VolumeFloatWin:
             self.root.geometry('+%d+%d' % (max(0, x), max(0, y)))
 
     def _toggle_compact(self):
+        if self._minimal:
+            self._set_minimal(False)
+            if self._compact:
+                return
         self._compact = not self._compact
         try:
             if self._compact:
@@ -677,7 +764,7 @@ class VolumeFloatWin:
 
     def _show_context_menu(self, event):
         # 索引 4 = 简洁模式项
-        self.ctx_menu.entryconfig(4, label='✓ 简洁模式' if self._compact else '简洁模式')
+        self.ctx_menu.entryconfig(4, label='✓ 简洁模式' if self._compact and not self._minimal else '简洁模式')
         try:
             self.ctx_menu.tk_popup(event.x_root, event.y_root)
         finally:

@@ -22,7 +22,7 @@ from tkinter import ttk, messagebox
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from volume_core import (load_settings, save_settings, resolve_stock,
                          normalize_code, CYCLE_SEC_DEFAULT,
-                         CYCLE_SEC_MIN, CYCLE_SEC_MAX, SETTINGS_FILE)
+                         CYCLE_SEC_MIN, CYCLE_SEC_MAX, SETTINGS_FILE, OPACITY_MIN)
 
 BG = '#F7F8FA'
 FG = '#1F2430'
@@ -41,8 +41,8 @@ class SettingsWin:
 
         root.title('量能监控 · 设置')
         root.configure(bg=BG)
-        root.geometry('640x520')
-        root.minsize(560, 460)
+        root.geometry('660x620')
+        root.minsize(610, 570)
 
         self._build()
 
@@ -110,13 +110,13 @@ class SettingsWin:
                       font=('PingFang SC', 11)).pack(side='left', padx=(0, 6))
 
         # ---- 轮播设置 ----
-        cyc = tk.LabelFrame(self.root, text=' 轮播设置 ', bg=BG, fg=FG,
+        cyc = tk.LabelFrame(self.root, text=' 悬浮框与轮播 ', bg=BG, fg=FG,
                             font=('PingFang SC', 11), bd=1, relief='solid')
         cyc.pack(fill='x', pady=(0, 6), **pad)
 
         row1 = tk.Frame(cyc, bg=BG)
         row1.pack(fill='x', padx=10, pady=(10, 4))
-        tk.Label(row1, text='切换间隔', bg=BG, fg=FG,
+        tk.Label(row1, text='常规轮播', bg=BG, fg=FG,
                  font=('PingFang SC', 11)).pack(side='left')
         self.var_cycle = tk.StringVar(value=str(self.cfg['cycle_sec']))
         tk.Spinbox(row1, from_=CYCLE_SEC_MIN, to=CYCLE_SEC_MAX, width=5,
@@ -125,6 +125,31 @@ class SettingsWin:
         tk.Label(row1, text='秒/项（%d~%d，默认 %d）—— 指数与个股之间循环'
                  % (CYCLE_SEC_MIN, CYCLE_SEC_MAX, CYCLE_SEC_DEFAULT),
                  bg=BG, fg=FG_DIM, font=('PingFang SC', 10)).pack(side='left')
+
+        mini = tk.Frame(cyc, bg=BG)
+        mini.pack(fill='x', padx=10, pady=4)
+        tk.Label(mini, text='极简轮播', bg=BG, fg=FG, font=('PingFang SC', 11)).pack(side='left')
+        self.var_minimal = tk.StringVar(value=str(self.cfg['minimal_sec']))
+        tk.Spinbox(mini, from_=CYCLE_SEC_MIN, to=CYCLE_SEC_MAX, width=5,
+                   textvariable=self.var_minimal, font=('PingFang SC', 11),
+                   relief='solid', bd=1).pack(side='left', padx=8)
+        tk.Label(mini, text='秒/项（1~120）  上证 → 创业板 → 科创50 → 放量/缩量',
+                 bg=BG, fg=FG_DIM, font=('PingFang SC', 10)).pack(side='left')
+
+        alpha = tk.Frame(cyc, bg=BG)
+        alpha.pack(fill='x', padx=10, pady=4)
+        tk.Label(alpha, text='透明度', width=8, anchor='w', bg=BG, fg=FG,
+                 font=('PingFang SC', 11)).pack(side='left')
+        self.var_opacity = tk.IntVar(value=self.cfg['opacity'])
+        tk.Label(alpha, text='更透明', bg=BG, fg=FG_DIM).pack(side='left')
+        tk.Scale(alpha, from_=OPACITY_MIN, to=100, variable=self.var_opacity,
+                 orient='horizontal', showvalue=False, bg=BG, highlightthickness=0,
+                 activebackground=ACCENT).pack(side='left', fill='x', expand=True, padx=8)
+        tk.Label(alpha, text='不透明', bg=BG, fg=FG_DIM).pack(side='left')
+        self.opacity_label = tk.Label(alpha, width=6, bg=BG, fg=FG)
+        self.opacity_label.pack(side='left')
+        self.var_opacity.trace_add('write', self._show_opacity)
+        self._show_opacity()
 
         row2 = tk.Frame(cyc, bg=BG)
         row2.pack(fill='x', padx=10, pady=(2, 10))
@@ -141,6 +166,7 @@ class SettingsWin:
                                    bg=BG, fg=FG_DIM, font=('PingFang SC', 10),
                                    anchor='w')
         self.lbl_status.pack(side='left', fill='x', expand=True)
+        self.lbl_status.config(width=20)
         tk.Button(foot, text='保存', command=self._save, width=8,
                   font=('PingFang SC', 11, 'bold'), fg='white', bg=ACCENT,
                   activebackground='#A31F1F', activeforeground='white',
@@ -264,18 +290,21 @@ class SettingsWin:
             self._refresh_tree()
 
     # ---------------- 保存 ----------------
+    def _show_opacity(self, *_):
+        self.opacity_label.config(text=f'{self.var_opacity.get()}%')
+
     def _save(self):
-        try:
-            cycle = int(float(self.var_cycle.get()))
-        except (TypeError, ValueError):
-            messagebox.showerror('切换间隔', '请填数字（%d~%d 秒）'
-                                 % (CYCLE_SEC_MIN, CYCLE_SEC_MAX))
-            return
-        if not (CYCLE_SEC_MIN <= cycle <= CYCLE_SEC_MAX):
-            messagebox.showerror('切换间隔', '请填 %d~%d 之间的整数秒'
-                                 % (CYCLE_SEC_MIN, CYCLE_SEC_MAX))
-            return
-        self.cfg['cycle_sec'] = cycle
+        for key, label, var in [('cycle_sec', '常规轮播', self.var_cycle),
+                                ('minimal_sec', '极简轮播', self.var_minimal)]:
+            try:
+                seconds = int(var.get())
+                if not CYCLE_SEC_MIN <= seconds <= CYCLE_SEC_MAX:
+                    raise ValueError
+            except ValueError:
+                messagebox.showerror(label, f'请填 {CYCLE_SEC_MIN}~{CYCLE_SEC_MAX} 之间的整数秒')
+                return
+            self.cfg[key] = seconds
+        self.cfg['opacity'] = self.var_opacity.get()
         self.cfg['show_volume'] = bool(self.var_vol.get())
         self.cfg['stocks'] = self.stocks
         try:
@@ -283,8 +312,9 @@ class SettingsWin:
         except Exception as e:
             messagebox.showerror('保存失败', '%s: %s' % (type(e).__name__, e))
             return
-        self.lbl_add.config(text='已保存 · %d 只股票 · 每 %d 秒切换一项'
-                            % (len(self.stocks), cycle), fg='#2E7D32')
+        self.lbl_status.config(text='已保存 · 常规 %d 秒 · 极简 %d 秒 · 不透明度 %d%%'
+                               % (self.cfg['cycle_sec'], self.cfg['minimal_sec'], self.cfg['opacity']),
+                               fg='#2E7D32')
 
 
 def main():

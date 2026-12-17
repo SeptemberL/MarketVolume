@@ -551,8 +551,11 @@ if not os.path.isdir(STATE_DIR):
 SETTINGS_FILE = os.path.join(STATE_DIR, '.settings.json')
 CYCLE_SEC_DEFAULT = 10         # 指数 <-> 个股 默认切换间隔(秒)
 CYCLE_SEC_MIN, CYCLE_SEC_MAX = 1, 120
+MINIMAL_SEC_DEFAULT = 6
+OPACITY_DEFAULT = 96
+OPACITY_MIN = 20
 DEFAULT_SETTINGS = {'cycle_sec': CYCLE_SEC_DEFAULT, 'show_volume': False,
-                    'stocks': []}
+                    'minimal_sec': MINIMAL_SEC_DEFAULT, 'opacity': OPACITY_DEFAULT, 'stocks': []}
 
 # 标题分段语义色(两端各自映射成自己的颜色对象)
 SEG_FLAT, SEG_UP, SEG_DN, SEG_DIM = 'flat', 'up', 'dn', 'dim'
@@ -585,9 +588,21 @@ def normalize_code(raw):
     return 'sz' + s
 
 
+def _display_settings(raw):
+    result = {}
+    for key, low, high in (('cycle_sec', CYCLE_SEC_MIN, CYCLE_SEC_MAX),
+                           ('minimal_sec', CYCLE_SEC_MIN, CYCLE_SEC_MAX),
+                           ('opacity', OPACITY_MIN, 100)):
+        try:
+            result[key] = min(high, max(low, int(raw.get(key, DEFAULT_SETTINGS[key]))))
+        except (TypeError, ValueError, OverflowError):
+            result[key] = DEFAULT_SETTINGS[key]
+    return result
+
+
 def load_settings():
     """读 .settings.json -> dict(缺失/损坏一律回默认, 绝不让主程序起不来)"""
-    s = {'cycle_sec': CYCLE_SEC_DEFAULT, 'show_volume': False, 'stocks': []}
+    s = dict(DEFAULT_SETTINGS, stocks=[])
     try:
         with open(SETTINGS_FILE, 'r', encoding='utf-8') as f:
             raw = json.load(f)
@@ -595,12 +610,7 @@ def load_settings():
         return s
     if not isinstance(raw, dict):
         return s
-    try:
-        s['cycle_sec'] = min(CYCLE_SEC_MAX, max(CYCLE_SEC_MIN,
-                                               int(raw.get('cycle_sec',
-                                                           CYCLE_SEC_DEFAULT))))
-    except (TypeError, ValueError):
-        s['cycle_sec'] = CYCLE_SEC_DEFAULT
+    s.update(_display_settings(raw))
     s['show_volume'] = bool(raw.get('show_volume', False))
     seen = set()
     for it in raw.get('stocks') or []:
@@ -616,8 +626,7 @@ def load_settings():
 
 def save_settings(s):
     """写 .settings.json(先写临时文件再替换, 避免主程序读到半截 JSON)"""
-    cs = s.get('cycle_sec')
-    data = {'cycle_sec': CYCLE_SEC_DEFAULT if cs is None else int(cs),
+    data = {**_display_settings(s),
             'show_volume': bool(s.get('show_volume')),
             'stocks': [{'code': normalize_code(x.get('code')),
                         'name': str(x.get('name') or x.get('code'))}

@@ -2,6 +2,7 @@
 .settings.json
 .settings.json.tmp
 .compact_mode
+.minimal_mode
 .win_position
 volume_menu.log
 .selftest_tmp/
