@@ -20,6 +20,27 @@ Windows 端是 tkinter 悬浮框**，除 GUI 外逻辑完全一致。
 
 ---
 
+## 免安装版
+
+- Windows x64 直接打开 [MarketVolume.exe](https://github.com/SeptemberL/MarketVolume/releases/latest/download/MarketVolume.exe)。双击悬浮框切换详情，右键打开设置。
+- Mac 解压 [MarketVolume-macOS.zip](https://github.com/SeptemberL/MarketVolume/releases/latest/download/MarketVolume-macOS.zip)，打开其中的 `MarketVolume.app`，点击顶部状态栏查看图表。请在 Mac 上解压，保留可执行权限。包内含 Apple 芯片和 Intel 两套运行库，未使用 Apple 开发者证书签名或公证，系统可能阻止首次启动。
+- 两端都包含 Python 和所需依赖，获取行情仍需联网。Windows 配置在 `%LOCALAPPDATA%\MarketVolume`，Mac 在 `~/Library/Application Support/MarketVolume`，与源码版的本地设置分开。
+
+## 沪深量能图表与爆量预警
+
+Windows **双击悬浮框** 在完整详情和简洁标题之间切换，单击拖动和右键菜单仍可用。
+macOS **点击状态栏** 即可在菜单顶部查看双图，无需浏览器。蓝线为最新交易日，
+紫线为上一交易日，红点标记爆量。移动鼠标查看同刻数据。实时行情优先显示，历史数据和
+涨跌停统计在后台补齐。Windows 底部时间为行情源报价时间。曲线对比最近两个交易日，
+柱图显示最新交易日的分钟成交额。数据取自腾讯沪深分时，
+不含北交所，原悬浮框的沪深京总额不变。
+
+**爆量预警** 默认开启，菜单可在本次运行中关闭。即使不打开图表也会监控。
+盘中约每 20 秒检查一次，完整分钟成交额达到同一上午或下午前 5 分钟均值的 2 倍时，
+Windows 置顶提示 12 秒并响铃，macOS 发系统通知（需允许通知）。同一分钟只报一次，
+历史记录不补发。09:30 为基数，午后重新积累样本，缺失分钟不参与判断。
+阈值由 `volume_pulse.py` 的 `THRESHOLD` 控制，修改后重启生效。
+
 ## 功能
 
 | 模块 | 说明 |
@@ -158,3 +179,12 @@ python3 -m venv venv
 
 *仅供个人学习使用，不构成投资建议。数据来自腾讯行情/东方财富，接口随时可能变化。*
 # MarketVolume
+
+### 重新打包（仅开发者需要）
+
+Windows 使用 Python 3.12 和 PyInstaller 6.22.3，运行 `python -m PyInstaller --onefile --windowed --name MarketVolume volume_float_win.py`。
+
+Mac 使用 `python build_macos.py 输入目录`。输入目录放置 python-build-standalone 20261215 的 CPython 3.12.16
+两份 `apple-darwin-install_only_stripped.tar.gz`，分别命名为 `aarch64.tar.gz`、`x86_64.tar.gz`。
+其 `mac/` 子目录放置 pyobjc-core、pyobjc-framework-Cocoa 的 13.1 版 CPython 3.12 universal2 wheel，
+以及 rumps 0.4.0、certifi 2026.11.20 的纯 Python wheel。脚本会检查运行库哈希、架构和 ZIP 权限。

@@ -27,6 +27,7 @@
 """
 import json
 import os
+import sys
 import time
 import urllib.parse
 import urllib.request
@@ -126,7 +127,7 @@ def fetch_realtime():
     for c in INDEX_CODES:
         if c not in codes:
             codes.append(c)
-    raw = _http('https://qt.gtimg.cn/q=%s' % ','.join(codes), 'gbk')
+    raw = _http('https://qt.gtimg.cn/q=%s' % ','.join(codes), 'gbk', timeout=10)
     rows = {}
     for line in raw.strip().split(';'):
         line = line.strip()
@@ -210,6 +211,7 @@ def fetch_limit_counts(date_str=None, cache_sec=LIMIT_CACHE_SEC):
 def fetch_daily(n=5):
     """腾讯日K(逐市场聚合) -> [(date, vol_hand, amount_wan)] 最近n个交易日(升序)"""
     agg = {}
+    coverage = {}
     for code in MARKET_CODES:
         try:
             url = ('https://proxy.finance.qq.com/ifzqgtimg/appstock/app/newfqkline/get'
@@ -219,9 +221,11 @@ def fetch_daily(n=5):
             for r in kl:
                 v, a = agg.get(r[0], (0.0, 0.0))
                 agg[r[0]] = (v + float(r[5]), a + float(r[8]))
+                coverage.setdefault(r[0], set()).add(code)
         except Exception:
             continue
-    return [(d, v, a) for d, (v, a) in sorted(agg.items())]
+    return [(d, v, a) for d, (v, a) in sorted(agg.items())
+            if len(coverage[d]) == len(MARKET_CODES)]
 
 
 def fetch_minute_kline(limit=MINUTE_LIMIT):
@@ -309,16 +313,19 @@ def yest_cum_amount_wan(yest_date, hhmm):
                 for rec in agg.values():
                     bj_vol = rec['vols'].get('bj899050', 0)
                     rec['amt_wan'] += bj_total * bj_vol / bj_day_vol
+        if not any('sh000001' in r['vols'] and 'sz399106' in r['vols']
+                   for r in agg.values()):
+            return None
         _YEST_INTRA_CACHE['yest_date'] = yest_date
         _YEST_INTRA_CACHE['data'] = agg
     agg = _YEST_INTRA_CACHE['data'] or {}
     # 取 <= hhmm 的最近交易行(午休/收盘自动落到 1130/1500)
     best = None
     for h in sorted(agg):
-        if h <= hhmm:
-            best = agg[h]['amt_wan']
-        else:
+        if h > hhmm:
             break
+        if 'sh000001' in agg[h]['vols'] and 'sz399106' in agg[h]['vols']:
+            best = agg[h]['amt_wan']
     return best
 
 
@@ -533,8 +540,15 @@ class PaceTracker:
 #   设置页 settings_win.py 写 .settings.json; 两端 App 轮询 mtime 热加载。
 #   标题在「指数视图」与「个股视图」之间按 cycle_sec 秒循环播放。
 # ============================================================
-SETTINGS_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)),
-                             '.settings.json')
+STATE_DIR = os.path.dirname(os.path.abspath(__file__))
+if getattr(sys, 'frozen', False):
+    STATE_DIR = os.path.join(os.environ.get('LOCALAPPDATA') or os.path.expanduser('~'),
+                             'MarketVolume')
+elif sys.platform == 'darwin' and '.app/Contents/' in STATE_DIR:
+    STATE_DIR = os.path.expanduser('~/Library/Application Support/MarketVolume')
+if not os.path.isdir(STATE_DIR):
+    os.makedirs(STATE_DIR, exist_ok=True)
+SETTINGS_FILE = os.path.join(STATE_DIR, '.settings.json')
 CYCLE_SEC_DEFAULT = 10         # 指数 <-> 个股 默认切换间隔(秒)
 CYCLE_SEC_MIN, CYCLE_SEC_MAX = 1, 120
 DEFAULT_SETTINGS = {'cycle_sec': CYCLE_SEC_DEFAULT, 'show_volume': False,
@@ -920,7 +934,7 @@ def stock_segments(st, show_volume=False, compact=False, with_today=True):
     return segs
 
 
-def analyze(now=None):
+def analyze(now=None, background=None):
     """主计算入口(无状态, 每次调用返回当前快照) -> dict
 
     字段:
@@ -936,12 +950,14 @@ def analyze(now=None):
     """
     now = now or datetime.now()
     rt = fetch_realtime()
-    daily = fetch_daily(5)
-    last_date = daily[-1][0]
+    # 以实时报价的交易日期为准，历史接口超时不应丢弃当前报价。
+    last_date = datetime.strptime(rt['time'][:8], '%Y%m%d').strftime('%Y-%m-%d')
+    daily = (background('daily', last_date, 3600, fetch_daily)
+             if background else fetch_daily(5)) or []
     today_str = now.strftime('%Y-%m-%d')
 
-    prev = daily[-2] if len(daily) >= 2 else daily[-1]   # 昨日(前一根)
-    prev_amount = prev[2]                                # 昨日全天成交额(万元)
+    prev = daily[-2] if len(daily) >= 2 and daily[-1][0] == last_date else None
+    prev_amount = prev[2] if prev else 0
 
     cur_amount = rt['amount_wan']
     today_cum = rt['vol_hand']                           # 今日累计成交量(手, 实时即累计)
@@ -969,7 +985,9 @@ def analyze(now=None):
     yest_cum, yest_total, vol_ratio_min, vol_diff = None, None, None, None
     minute_ok = False
     try:
-        yest, ybars = split_yesterday(fetch_minute_kline())
+        bars = (background('bars', last_date, 3600, fetch_minute_kline)
+                if background else fetch_minute_kline())
+        yest, ybars = split_yesterday(bars or [])
         if ybars:
             yest_total = sum(float(r[5]) for r in ybars)
             n = trading_minutes_passed(now)
@@ -986,10 +1004,13 @@ def analyze(now=None):
     # 取代原"昨日全天×线性时间进度"估算(早盘量能远超线性, 会严重虚高放量)
     yest_cum_amt = None
     yest_date = None
-    if is_trading_day and len(daily) >= 2:
+    if is_trading_day and prev:
         yest_date = prev[0]                       # 'yyyy-mm-dd'
         try:
-            yest_cum_amt = yest_cum_amount_wan(yest_date, now.strftime('%H%M'))
+            if background and _YEST_INTRA_CACHE['yest_date'] != yest_date:
+                background('intraday', yest_date, 60, lambda: yest_cum_amount_wan(yest_date, '1500'))
+            else:
+                yest_cum_amt = yest_cum_amount_wan(yest_date, now.strftime('%H%M'))
         except Exception:
             yest_cum_amt = None                   # 失败回退线性估算
 
@@ -1036,7 +1057,8 @@ def analyze(now=None):
     # ---- 涨跌停家数(东财, 附加信息: 失败/非交易日为 None, 不显示) ----
     # 日期用"最新交易日"(日K末根): 盘中=今天, 开盘前/休市=上一交易日
     try:
-        lc = fetch_limit_counts(last_date)
+        lc = (background('limits', last_date, LIMIT_CACHE_SEC, lambda: fetch_limit_counts(last_date))
+              if background else fetch_limit_counts(last_date)) or {}
     except Exception:
         lc = {}
 

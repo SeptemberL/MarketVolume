@@ -18,16 +18,21 @@
 退出: 右键菜单 -> 退出, 或点击右上角 ✕
 """
 import os
+import queue
+import threading
 import subprocess
 import sys
 import time
 from datetime import datetime
 import tkinter as tk
+from volume_background import BackgroundData
+from volume_pulse import Pulse
+from pulse_canvas import PulseCanvas
 from tkinter import font as tkfont
 
 # ---- 复用 macOS 版同一核心逻辑(纯标准库, 跨平台) ----
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from volume_core import (analyze, fmt_amount, fmt_hand, index_brief, PaceTracker,
+from volume_core import (STATE_DIR, analyze, fmt_amount, fmt_hand, index_brief, PaceTracker,
                          limit_segments, fmt_limits, fmt_limit_date, need_flash,
                          FLASH_SEC, STATE_NA, STATE_UP, STATE_DN,
                          LIMIT_SEG_UP, LIMIT_SEG_DN,
@@ -42,8 +47,8 @@ REFRESH_RETRY = 2
 REFRESH_RETRY_DELAY = 2
 FAIL_STREAK_SLOW = 3
 SLOW_REFRESH_SEC = 30
-POS_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), '.win_position')
-COMPACT_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), '.compact_mode')
+POS_FILE = os.path.join(STATE_DIR, '.win_position')
+COMPACT_FILE = os.path.join(STATE_DIR, '.compact_mode')
 SETTINGS_WIN = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'settings_win.py')
 
 # 颜色(中国股市惯例: 涨/放量=红, 跌/缩量=绿)
@@ -64,8 +69,9 @@ SEG_COLORS = {SEG_UP: C_UP, SEG_DN: C_DN, SEG_FLAT: C_FG, SEG_DIM: C_TITLE_DIM}
 class VolumeFloatWin:
     """Windows 悬浮框量能监控"""
 
-    def __init__(self):
+    def __init__(self, expanded=False):
         self.root = tk.Tk()
+        self.pulse = Pulse()
         self.root.title('量能监控')
         self.root.overrideredirect(True)         # 无边框
         self.root.attributes('-topmost', True)   # 置顶
@@ -79,7 +85,10 @@ class VolumeFloatWin:
         self._prev_amount_wan = None
         self._delta_wan = None
         self._fail_streak = 0
-        self._last_try_ts = 0.0
+        self._refresh_timer = None
+        self._refreshing = False
+        self._results = queue.SimpleQueue()
+        self._background = BackgroundData()
         self._expanded = False
         self._compact = os.path.exists(COMPACT_FILE)
         # 跌停告警闪烁: 跌停家数>10 时每分钟闪一次(见 volume_core.need_flash)
@@ -107,14 +116,19 @@ class VolumeFloatWin:
 
         # ---- UI ----
         self._build_ui()
+        self._set_title_segments([('正在加载行情…', C_FG_DIM)])
         self._restore_position()
+        if expanded:
+            self._toggle_expand()
 
         # ---- 拖拽/菜单(全局绑定, 用 x_root 屏幕坐标避免事件目标漂移) ----
         self.root.bind_all('<Button-1>', self._on_drag_start)
         self.root.bind_all('<B1-Motion>', self._on_drag_motion)
+        self.root.bind('<Double-Button-1>', self._double_click)
         self.root.bind_all('<Button-3>', self._show_context_menu)
 
         # ---- 启动 ----
+        self.pulse.tick()
         self.refresh()
         self.root.after(1000, self._tick_flash)   # 1秒心跳: 管跌停告警闪烁
         self.root.after(1000, self._tick_cycle)   # 1秒心跳: 管轮播/设置热加载
@@ -154,9 +168,24 @@ class VolumeFloatWin:
             self._update_title(self._last_snapshot)
             self._update_detail(self._last_snapshot)
 
+    def _show_spike(self, text):
+        popup = tk.Toplevel(self.root)
+        popup.overrideredirect(True)
+        popup.attributes('-topmost', True)
+        tk.Label(popup, text='沪深爆量  ·  ' + text, bg='#8e2232', fg='white',
+                 padx=16, pady=12, font=self.font_main).pack()
+        popup.geometry('-24+56')
+        popup.after(12000, popup.destroy)
+        self.root.bell()
+
     def _tick_cycle(self):
         """每秒心跳: 到点切换视图(指数 <-> 个股), 顺带热加载设置"""
         try:
+            alert = self.pulse.tick()
+            if self._expanded:
+                self.chart.render(self.pulse)
+            if alert:
+                self._show_spike(alert)
             self._reload_settings_if_changed()
             keys = self._cycle_keys
             if len(keys) > 1:
@@ -176,21 +205,18 @@ class VolumeFloatWin:
             return None
         return (getattr(self, '_stocks', None) or {}).get(self._view)
 
-    def _fetch_stocks(self, snap):
+    @staticmethod
+    def _fetch_stocks(codes, snap):
         """抓一轮监视股票(含昨日基准/预测/增减); 失败不影响大盘标题"""
-        codes = [s['code'] for s in self._cfg().get('stocks') or []]
         if not codes:
-            self._stocks = {}
-            return
+            return []
         try:
-            rows = watch_snapshot(codes, snap)
+            return watch_snapshot(codes, snap)
         except Exception as e:
             print('[%s] 个股行情获取失败: %s: %s'
                   % (datetime.now().strftime('%H:%M:%S'), type(e).__name__, str(e)[:100]),
                   file=sys.stderr)
             return
-        self._stock_tracker.update(rows)
-        self._stocks = {r['code']: r for r in rows}
 
     # ============ UI 构建 ============
     def _build_ui(self):
@@ -211,6 +237,8 @@ class VolumeFloatWin:
 
         # 详情面板(默认隐藏)
         self.detail_frame = tk.Frame(self.root, bg=C_BG_DETAIL)
+        self.chart = PulseCanvas(self.detail_frame, C_BG_DETAIL)
+        self.chart.pack(fill='x')
         self.detail_text = tk.Label(self.detail_frame, text='', font=self.font_small,
                                     bg=C_BG_DETAIL, fg=C_FG, justify='left', anchor='w')
         self.detail_text.pack(fill='both', expand=True, padx=8, pady=(0, 6))
@@ -231,6 +259,9 @@ class VolumeFloatWin:
                                   command=self._open_settings)
         self.ctx_menu.add_command(label='简洁模式', command=self._toggle_compact)
         self.ctx_menu.add_separator()
+        self.alert_enabled = tk.BooleanVar(value=True)
+        self.ctx_menu.add_checkbutton(label='爆量预警', variable=self.alert_enabled,
+                                      command=self.pulse.toggle)
         self.ctx_menu.add_command(label='退出', command=self._quit)
 
     def _set_title_segments(self, parts):
@@ -274,24 +305,53 @@ class VolumeFloatWin:
 
     # ============ 刷新逻辑 ============
     def refresh(self):
-        """主刷新: 调 analyze() 取快照 -> 更新 UI; 降频/失败重试与 macOS 版一致"""
-        gap = SLOW_REFRESH_SEC if self._fail_streak >= FAIL_STREAK_SLOW else REFRESH_SEC
-        now = time.time()
-        if now - self._last_try_ts < gap:
-            self._schedule_next()
+        """手动刷新替换定时刷新。只允许一轮在途请求。"""
+        if self._refreshing:
             return
-        self._last_try_ts = now
+        if self._refresh_timer is not None:
+            self.root.after_cancel(self._refresh_timer)
+            self._refresh_timer = None
+        self._refreshing = True
+        if self._last_err:
+            self._set_fail_ui()
+        codes = [s['code'] for s in self._cfg().get('stocks') or []]
+        threading.Thread(target=self._load_quotes, args=(codes,), daemon=True).start()
+        self.root.after(100, self._poll_quotes)
 
+    def _load_quotes(self, codes):
+        """后台只请求数据，不调用 Tk，也不修改当前轮播状态。"""
         snap, last_err = None, None
         for attempt in range(REFRESH_RETRY):
             try:
-                snap = analyze()
+                snap = analyze(background=self._background)
                 break
             except Exception as e:
                 last_err = '%s: %s' % (type(e).__name__, str(e)[:100])
                 if attempt < REFRESH_RETRY - 1:
                     time.sleep(REFRESH_RETRY_DELAY)
 
+        rows = None
+        if snap and codes:
+            rows = self._background('stocks', (snap['latest_date'], tuple(codes)), 0,
+                                    lambda: self._fetch_stocks(codes, snap))
+        self._results.put((snap, last_err, codes, rows))
+
+    def _poll_quotes(self):
+        try:
+            snap, last_err, codes, rows = self._results.get_nowait()
+        except queue.Empty:
+            self.root.after(100, self._poll_quotes)
+            return
+        self._refreshing = False
+        try:
+            if rows is not None and codes == [s['code'] for s in self._cfg().get('stocks') or []]:
+                self._stock_tracker.update(rows)
+                self._stocks = {r['code']: r for r in rows}
+            self._apply_quotes(snap, last_err)
+        finally:
+            self._schedule_next()
+
+    def _apply_quotes(self, snap, last_err):
         if snap:
             self._fail_streak = 0
             self._last_err = None
@@ -299,37 +359,40 @@ class VolumeFloatWin:
             self._delta_wan = (snap['cur_amount_wan'] - self._prev_amount_wan
                                if self._prev_amount_wan is not None else None)
             self._pace.update(snap)
-            self._fetch_stocks(snap)
             self._update_title(snap)
             self._update_detail(snap)
             self._update_status(snap)
+            self.root.after(50, self._fit_screen)
             self._prev_amount_wan = snap['cur_amount_wan']
         else:
             self._fail_streak += 1
             self._last_err = last_err
             self._set_fail_ui()
 
-        self._schedule_next()
-
     def _schedule_next(self):
         if self._last_err:
-            self.root.after(1000, self._tick_countdown)
+            gap = SLOW_REFRESH_SEC if self._fail_streak >= FAIL_STREAK_SLOW else REFRESH_SEC
+            self._retry_at = time.monotonic() + gap
+            self._tick_countdown()
         else:
-            self.root.after(REFRESH_SEC * 1000, self.refresh)
+            self._refresh_timer = self.root.after(REFRESH_SEC * 1000, self.refresh)
 
     def _tick_countdown(self):
         """失败倒计时: 每秒更新标题剩余秒数"""
-        if not self._last_err:
+        remaining = self._retry_at - time.monotonic()
+        if remaining <= 0:
             self.refresh()
             return
-        gap = SLOW_REFRESH_SEC if self._fail_streak >= FAIL_STREAK_SLOW else REFRESH_SEC
-        remain = max(1, int(gap - (time.time() - self._last_try_ts)) + 1)
+        remain = int(remaining) + 1
         ts = '--:--'
         if self._last_snapshot and self._last_snapshot.get('update_time'):
             hhmmss = self._last_snapshot['update_time']
             ts = '%s:%s' % (hhmmss[8:10], hhmmss[10:12])
-        self._set_title_segments([('更新失败 %ds后重试 旧%s' % (remain, ts), C_WARN)])
-        self.root.after(1000, self._tick_countdown)
+        if self._last_snapshot:
+            self.lbl_status.config(text='旧行情 %s | %ds 后重试 | %s' % (ts, remain, self._last_err[:42]))
+        else:
+            self._set_title_segments([('更新失败 %ds后重试' % remain, C_WARN)])
+        self._refresh_timer = self.root.after(1000, self._tick_countdown)
 
     # ============ 标题更新 ============
     def _index_segments(self, s, price_dec=1, pct_dec=2):
@@ -362,9 +425,8 @@ class VolumeFloatWin:
             self._set_title_segments([('沪创科 休市', C_FG_DIM)])
             return
         if ph == 'pre_open':
-            self._set_title_segments([('沪创科 未开盘 昨%s'
-                                       % fmt_amount(s['prev_amount_wan'], abbr=True),
-                                       C_FG_DIM)])
+            previous = fmt_amount(s['prev_amount_wan'], abbr=True) if s['prev_amount_wan'] else '--'
+            self._set_title_segments([('沪创科 未开盘 昨%s' % previous, C_FG_DIM)])
             return
 
         if self._compact:
@@ -472,7 +534,8 @@ class VolumeFloatWin:
                 fmt_amount(b.get('sh000001', 0)),
                 fmt_amount(b.get('sz399106', 0)),
                 fmt_amount(b.get('bj899050', 0))))
-        L.append('昨日全天(沪深京): %s' % fmt_amount(s['prev_amount_wan']))
+        previous = fmt_amount(s['prev_amount_wan']) if s['prev_amount_wan'] else '暂缺'
+        L.append('昨日全天(沪深京): %s' % previous)
         if s.get('limit_up') is not None or s.get('limit_down') is not None:
             L.append('涨跌停(%s): %s'
                      % (fmt_limit_date(s.get('limit_date')), fmt_limits(s)))
@@ -554,12 +617,15 @@ class VolumeFloatWin:
             parts.append('轮播 %d 项/%ds' % (len(keys), self._cycle_sec()))
         if self._compact:
             parts.append('简洁模式')
-        parts.append(datetime.now().strftime('%H:%M:%S'))
+        stamp = s.get('update_time', '')
+        if len(stamp) >= 14:
+            parts.append('行情 %s:%s:%s' % (stamp[8:10], stamp[10:12], stamp[12:14]))
         self.lbl_status.config(text=' | '.join(parts))
 
     def _set_fail_ui(self):
-        self._set_title_segments([('更新失败, 重试中…', C_WARN)])
-        self.lbl_status.config(text='连续失败 %d 次' % self._fail_streak)
+        if not self._last_snapshot:
+            self._set_title_segments([('更新失败, 重试中…', C_WARN)])
+        self.lbl_status.config(text='连续失败 %d 次 | %s' % (self._fail_streak, str(self._last_err)[:55]))
         if self._last_snapshot:
             self._update_detail(self._last_snapshot)
 
@@ -568,14 +634,33 @@ class VolumeFloatWin:
         self._quit()
         return 'break'   # 阻断 bind_all 的拖拽
 
+    def _double_click(self, event):
+        if event.widget is self.lbl_close or event.widget.winfo_toplevel() is not self.root:
+            return
+        self._on_drag_start(event)
+        if self._compact != self._expanded:
+            self._toggle_compact()
+        self._toggle_expand()
+        return 'break'
+
     def _toggle_expand(self):
         self._expanded = not self._expanded
         if self._expanded:
             self.detail_frame.pack(fill='both', expand=True, padx=2, pady=(2, 0))
+            self.chart.render(self.pulse)
+            self.root.after(50, self._fit_screen)
             if self._last_snapshot:
                 self._update_detail(self._last_snapshot)
         else:
             self.detail_frame.pack_forget()
+
+    def _fit_screen(self):
+        width = self.root.winfo_reqwidth()
+        height = self.root.winfo_reqheight()
+        x = min(self.root.winfo_x(), self.root.winfo_screenwidth() - width)
+        y = min(self.root.winfo_y(), self.root.winfo_screenheight() - height)
+        if 0 <= self.root.winfo_x() < self.root.winfo_screenwidth() and 0 <= self.root.winfo_y() < self.root.winfo_screenheight():
+            self.root.geometry('+%d+%d' % (max(0, x), max(0, y)))
 
     def _toggle_compact(self):
         self._compact = not self._compact
@@ -591,7 +676,7 @@ class VolumeFloatWin:
         self._update_status(self._last_snapshot or {})
 
     def _show_context_menu(self, event):
-        # 索引 4 = 简洁模式项(0 展开 1 刷新 2 分隔 3 设置 4 简洁 5 分隔 6 退出)
+        # 索引 4 = 简洁模式项
         self.ctx_menu.entryconfig(4, label='✓ 简洁模式' if self._compact else '简洁模式')
         try:
             self.ctx_menu.tk_popup(event.x_root, event.y_root)
@@ -601,8 +686,11 @@ class VolumeFloatWin:
     def _open_settings(self):
         """拉起设置窗口(独立进程: tkinter 窗口与悬浮框各跑各的事件循环)"""
         try:
-            subprocess.Popen([sys.executable, SETTINGS_WIN],
-                             cwd=os.path.dirname(SETTINGS_WIN))
+            if getattr(sys, 'frozen', False):
+                subprocess.Popen([sys.executable, '--settings'],
+                                 env=dict(os.environ, PYINSTALLER_RESET_ENVIRONMENT='1'))
+            else:
+                subprocess.Popen([sys.executable, SETTINGS_WIN], cwd=os.path.dirname(SETTINGS_WIN))
         except Exception as e:
             print('[设置] 打开失败: %s: %s' % (type(e).__name__, e), file=sys.stderr)
 
@@ -652,4 +740,8 @@ if __name__ == '__main__':
     if sys.platform == 'darwin':
         print('macOS 请使用 volume_menu.py (状态栏版)', file=sys.stderr)
         sys.exit(1)
-    VolumeFloatWin()
+    if '--settings' in sys.argv:
+        from settings_win import main
+        main()
+    else:
+        VolumeFloatWin(expanded='--expanded' in sys.argv)

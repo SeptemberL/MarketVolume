@@ -19,13 +19,19 @@ import os
 import subprocess
 import sys
 import time
+import threading
+import traceback
+import queue
 from datetime import datetime
 
 import rumps
+from volume_pulse import Pulse
+from volume_background import BackgroundData
+from pulse_mac import chart_view
 from AppKit import (NSColor, NSMutableAttributedString,
                     NSForegroundColorAttributeName, NSBackgroundColorAttributeName)
 
-from volume_core import (analyze, fmt_amount, fmt_hand, index_brief, PaceTracker,
+from volume_core import (STATE_DIR, analyze, fmt_amount, fmt_hand, index_brief, PaceTracker,
                          limit_segments, fmt_limits, fmt_limit_date, need_flash,
                          FLASH_SEC, STATE_NA, STATE_UP, STATE_DN,
                          LIMIT_SEG_UP, LIMIT_SEG_DN,
@@ -39,8 +45,7 @@ REFRESH_RETRY = 2       # 单次刷新内分析失败重试次数(analyze 内部
 REFRESH_RETRY_DELAY = 2 # 重试间隔(秒)
 FAIL_STREAK_SLOW = 3    # 连续失败达到该次数后降频, 避免每10秒反复阻塞 UI
 SLOW_REFRESH_SEC = 30   # 接口故障期刷新间隔(秒), 恢复成功后自动回到 REFRESH_SEC
-COMPACT_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)),
-                            '.compact_mode')  # 简洁模式开关持久化(存在即开启)
+COMPACT_FILE = os.path.join(STATE_DIR, '.compact_mode')
 SETTINGS_WIN = os.path.join(os.path.dirname(os.path.abspath(__file__)),
                             'settings_win.py')   # 设置窗口(独立进程拉起)
 
@@ -56,6 +61,16 @@ SEG_COLORS = {SEG_UP: UP_COLOR, SEG_DN: DN_COLOR,
 class VolumeMenuApp(rumps.App):
     def __init__(self):
         super().__init__('量能监控', title='沪指 加载中…')
+        self.pulse = Pulse()
+        self._background = BackgroundData()
+        self._pending = False
+        self._results = queue.SimpleQueue()
+        self._chart = chart_view(self.pulse)
+        self._chart_item = rumps.MenuItem('沪深量能')
+        self._chart_item._menuitem.setView_(self._chart)
+        self._chart_days = None
+        self._chart_error = False
+        self.pulse.tick()
         self._pace = PaceTracker()    # 分钟级节奏(vs 1分钟前): 转换检测专用
         self._last_snapshot = None    # 最近一次成功快照
         self._last_err = None
@@ -81,6 +96,7 @@ class VolumeMenuApp(rumps.App):
         self._cycle_ts = time.time()
         self._settings_win = None     # 设置窗口控制器(AppKit, 需强引用)
 
+        self._rebuild_menu()
         self.timer = rumps.Timer(self.refresh, REFRESH_SEC)
         self.timer.start()
         self.flash_timer = rumps.Timer(self._tick_flash, 1)   # 1秒心跳: 管闪烁
@@ -119,6 +135,16 @@ class VolumeMenuApp(rumps.App):
 
     def _tick_cycle(self, _):
         """每秒心跳: 到点切换视图(指数 <-> 个股), 顺带热加载设置"""
+        alert = self.pulse.tick()
+        if self._chart_days is not self.pulse.days or self._chart_error != self.pulse.error:
+            self._chart_days, self._chart_error = self.pulse.days, self.pulse.error
+            self._chart.setNeedsDisplay_(True)
+        if self._pending and not self._results.empty():
+            self._pending = False
+            self._apply_refresh(*self._results.get_nowait())
+        if alert:
+            subprocess.Popen(['osascript', '-e',
+                              f'display notification "{alert}" with title "沪深爆量" sound name "Glass"'])
         self._reload_settings_if_changed()
         keys = self._cycle_keys
         if len(keys) <= 1:               # 只有指数: 不需切换
@@ -192,21 +218,32 @@ class VolumeMenuApp(rumps.App):
         # 接口故障降频: 连续失败期间跳过中间周期, 避免每10秒反复长时间阻塞 UI
         gap = SLOW_REFRESH_SEC if self._fail_streak >= FAIL_STREAK_SLOW else REFRESH_SEC
         now = time.time()
-        if now - self._last_try_ts < gap:
+        if self._pending or now - self._last_try_ts < gap:
             return
         self._last_try_ts = now
+        self._pending = True
+        codes = tuple(s['code'] for s in self._cfg().get('stocks') or [])
+        threading.Thread(target=self._load_quotes, args=(codes,), daemon=True).start()
 
+    def _load_quotes(self, codes):
         snap = None
         last_err = None
         for attempt in range(REFRESH_RETRY):
             try:
-                snap = analyze()
+                snap = analyze(background=self._background)
                 break
             except Exception as e:
                 last_err = '%s: %s' % (type(e).__name__, e)
                 if attempt < REFRESH_RETRY - 1:
                     time.sleep(REFRESH_RETRY_DELAY)
 
+        rows = None
+        if snap and codes:
+            rows = self._background('stocks', (snap['latest_date'], codes), 0,
+                                    lambda: watch_snapshot(list(codes), snap))
+        self._results.put((snap, last_err, codes, rows))
+
+    def _apply_refresh(self, snap, last_err, codes, rows):
         if snap:
             self._fail_streak = 0
             if self._fail_timer is not None:
@@ -218,7 +255,9 @@ class VolumeMenuApp(rumps.App):
             self._delta_wan = (snap['cur_amount_wan'] - self._prev_amount_wan
                                if self._prev_amount_wan is not None else None)
             self._pace.update(snap)
-            self._fetch_stocks(snap)
+            if rows is not None and codes == tuple(s['code'] for s in self._cfg().get('stocks') or []):
+                self._stock_tracker.update(rows)
+                self._stocks = {r['code']: r for r in rows}
             self._set_colored_title(snap)
             self._prev_amount_wan = snap['cur_amount_wan']
         else:
@@ -421,13 +460,15 @@ class VolumeMenuApp(rumps.App):
     # ---------- 菜单 ----------
     def _rebuild_menu(self):
         s = self._last_snapshot
+        self.menu.clear()
         if not s:
-            self.menu = [rumps.MenuItem('暂无数据')]
+            self.menu = [self._chart_item, rumps.MenuItem('行情暂缺' if self._last_err else '正在加载行情…'),
+                         rumps.MenuItem('退出', callback=rumps.quit_application)]
             return
 
         ph = {'pre_open': '未开盘', 'trading': '交易中', 'lunch': '午休',
               'closed': '已收盘', 'weekend': '休市'}[s['phase']]
-        items = []
+        items = [self._chart_item, None]
 
         idxs = s.get('indices') or [{'abbr': '沪', 'name': '上证指数',
                                      'price': s['price'],
@@ -451,7 +492,8 @@ class VolumeMenuApp(rumps.App):
                                         % (fmt_amount(b.get('sh000001', 0)),
                                            fmt_amount(b.get('sz399106', 0)),
                                            fmt_amount(b.get('bj899050', 0)))))
-        items.append(rumps.MenuItem('昨日全天(沪深京): %s' % fmt_amount(s['prev_amount_wan'])))
+        previous = fmt_amount(s['prev_amount_wan']) if s['prev_amount_wan'] else '暂缺'
+        items.append(rumps.MenuItem('昨日全天(沪深京): %s' % previous))
         if s.get('limit_up') is not None or s.get('limit_down') is not None:
             items.append(rumps.MenuItem('涨跌停(%s): %s'
                                         % (fmt_limit_date(s.get('limit_date')),
@@ -539,8 +581,14 @@ class VolumeMenuApp(rumps.App):
             '%s简洁模式(标题减半, 防被宽菜单App挤出状态栏)'
             % ('✓ ' if self._compact else ''),
             callback=self._toggle_compact))
+        items.append(rumps.MenuItem(('✓ ' if self.pulse.enabled else '') + '爆量预警',
+                                    callback=self._toggle_pulse))
         items.append(rumps.MenuItem('退出', callback=rumps.quit_application))
         self.menu = items
+
+    def _toggle_pulse(self, _):
+        self.pulse.toggle()
+        self._rebuild_menu()
 
     def _open_settings(self, _):
         """打开设置窗口
